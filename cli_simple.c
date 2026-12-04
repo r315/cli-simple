@@ -7,7 +7,7 @@
 
 #if ENABLE_CLI_COLOR
 #define VT100_BOLD   "\e[1m"
-#define VT100_NORMAL "\e[m"
+#define VT100_NORMAL "\e[0m"
 #else
 #define VT100_BOLD
 #define VT100_NORMAL
@@ -107,6 +107,24 @@ static cli_command_t * CLI_GetCommand(uint8_t *Buffer)
 }
 
 // =============================================================================
+// CLI_putchar
+// =============================================================================
+/*!
+ *
+ * Local putchar to avoid libc
+ *
+ * \param c Character to be printed
+ *
+ * \return - None
+ *
+ */
+// =============================================================================
+static void CLI_putchar(char c)
+{
+    stdinout->write((const char*)&c, 1);
+}
+
+// =============================================================================
 // CLI_Clear
 // =============================================================================
 /*!
@@ -121,7 +139,39 @@ static cli_command_t * CLI_GetCommand(uint8_t *Buffer)
 // =============================================================================
 void CLI_Clear(void)
 {
-    printf("\e[2J\r");
+    stdinout->write("\e[2J\r", 5);
+}
+
+// =============================================================================
+// CLI_CursorMoveLeft
+// =============================================================================
+/*!
+ *
+ * Move terminal cursor n characters to left using VT100 command
+ *
+ * \param n - Number of characters to move (0-99)
+ *
+ * \return - None
+ *
+ */
+// =============================================================================
+static void CLI_CursorMoveLeft(uint8_t n)
+{
+    if(n == 0){
+        return;
+    }
+
+    char buf[5] = {'\e', '['};
+    uint8_t len = 2;
+
+    if(n >= 10){
+        buf[len++] = '0' + n / 10;
+        n %= 10;
+    }
+
+    buf[len++] = '0' + n;
+    buf[len++] = 'D';
+    stdinout->write(buf, len);
 }
 
 // =============================================================================
@@ -156,6 +206,7 @@ static void CLI_HistoryInit(cli_history_t *Hist)
     }
 }
 
+#if ENABLE_CLI_HISTORY_DUMP
 // =============================================================================
 // CLI_HistoryDump
 // =============================================================================
@@ -178,15 +229,34 @@ static void CLI_HistoryDump(cli_history_t *Hist) {
         return;
     }
 
-    for (Index = 0; Index < CLI_HISTORY_SIZE; Index++)
-    {
+    for (Index = 0; Index < CLI_HISTORY_SIZE; Index++) {
         printf("\n%c %u %s", (Index == Hist->head) ? '>' : ' ', Index, Hist->history[Index]);
     }
 
-    putchar('\n');
-    putchar('\n');
+    stdinout->write("\n\n", 2);
 }
 
+// =============================================================================
+// CLI_History
+// =============================================================================
+/*!
+ *
+ * Wrapper for CLI_HistoryDump
+ *
+ *
+ * \param - void
+ *
+ *
+ * \return - cli_result_t
+ *
+ */
+// =============================================================================
+int CLI_History(void)
+{
+    CLI_HistoryDump(&History);
+    return CLI_OK;
+}
+#endif
 // =============================================================================
 // CLI_HistoryAdd
 // =============================================================================
@@ -299,27 +369,6 @@ static uint8_t *CLI_HistoryGet(cli_history_t *Hist, int8_t Dir)
 }
 
 // =============================================================================
-// CLI_History
-// =============================================================================
-/*!
- *
- * Wrapper for CLI_HistoryDump
- *
- *
- * \param - void
- *
- *
- * \return - cli_result_t
- *
- */
-// =============================================================================
-int CLI_History(void)
-{
-    CLI_HistoryDump(&History);
-    return CLI_OK;
-}
-
-// =============================================================================
 // CLI_Init
 // =============================================================================
 /*!
@@ -343,7 +392,7 @@ void CLI_Init (const char *prompt, const stdinout_t *io)
 
    Prompt = (prompt == NULL) ? "cli>" : prompt;
 
-   setvbuf(stdout, NULL, _IONBF, 0); // make stdout non-buffered
+   //setvbuf(stdout, NULL, _IONBF, 0); // make stdout non-buffered
 
    CLI_HistoryInit(&History);
 }
@@ -409,28 +458,31 @@ uint8_t *CLI_LineGet(void)
 // =============================================================================
 static void CLI_LineReplace(uint8_t *new_line) {
     int new_line_len;
+    uint8_t erase;
 
     if(!new_line){
         return;
     }
 
     new_line_len = strlen((const char*)new_line);
+    erase = CliLineLen;
 
     if(new_line_len > 0 && new_line_len < CLI_LINE_MAX_LEN){
         memcpy(CliLineBuffer, new_line, new_line_len);
 
-      if(CliEdit){
-         printf("\e[%uC", CliEdit);
-         CliEdit = 0;
-      }
+        /* Move cursor to line start */
+        if(CliEdit){
+            /* in edit mode subtract cursor edit position */
+            erase -= CliEdit;
+            CliEdit = 0;
+        }
+        /* Move cursor to left */
+        CLI_CursorMoveLeft(erase);
+        /* erase to end of line (inclusive) */
+        stdinout->write("\e[K", 3);
 
-      while(CliLineLen--){
-         printf("\b \b");
-      }
-
-      CliLineLen = new_line_len;
-
-      printf("%s", new_line);
+        CliLineLen = new_line_len;
+        stdinout->write((const char*)new_line, new_line_len);
     }
 }
 
@@ -507,16 +559,16 @@ cli_result_t CLI_LinePushChar(uint8_t c)
              break;
 
           case 'C':
-             //puts ("RIGTH");
+             //puts ("RIGHT");
              if(CliEdit > 0){
-                printf("\e[1C");
+                stdinout->write("\e[1C", 4);
                 CliEdit--;
              }
              break;
           case 'D':
              //puts ("LEFT");
              if(CliEdit < CliLineLen){
-                printf("\e[1D");
+                stdinout->write("\e[1D", 4);
                 CliEdit++;
              }
              break;
@@ -544,30 +596,27 @@ cli_result_t CLI_LinePushChar(uint8_t c)
           if (CliLineLen > 0)
           {
              if(!CliEdit){
-                putchar('\b');
-                putchar(' ');
-                putchar('\b');
+                stdinout->write("\b \b", 3);
              }else{
                 uint8_t offset = CliLineLen - CliEdit;
 
-                if((CliLineLen - CliEdit) == 0){
+                if(offset == 0){
                    // We are at prompt end, dont allow backspace
                    break;
                 }
 
                 // move cursor one character to left
-                putchar('\b');
-
-                // Move and print remaning string
+                CLI_putchar ('\b');
+                // Shift remaining characters to left by one
                 for(uint8_t i = 0; i < CliEdit; i++){
                    CliLineBuffer[offset + i - 1] = CliLineBuffer[offset + i];
-                   putchar (CliLineBuffer[offset + i]);
                 }
-
+                /* Print string starting from edit offset */
+                stdinout->write((const char*)(CliLineBuffer + offset), CliEdit);
                 // Erase last character
-                putchar(' ');
+                CLI_putchar (' ');
                 // Move cursor back to edit position
-                printf("\e[%uD", CliEdit + 1);
+                CLI_CursorMoveLeft(CliEdit + 1);
              }
              CliLineLen--;
           }
@@ -578,8 +627,7 @@ cli_result_t CLI_LinePushChar(uint8_t c)
        case '\r':
        {
           CliLineBuffer[CliLineLen] = '\0';
-          // print new line
-          puts ("");
+          CLI_putchar ('\n');
           return CLI_LINE_READ;
        }
 
@@ -589,7 +637,7 @@ cli_result_t CLI_LinePushChar(uint8_t c)
           {
              if(!CliEdit){
                 CliLineBuffer[CliLineLen++] = c;
-                putchar (c);
+                CLI_putchar (c);
              }else{
                 uint8_t offset = CliLineLen - CliEdit;
 
@@ -602,11 +650,11 @@ cli_result_t CLI_LinePushChar(uint8_t c)
 
                 // Print remanig string with new character already inserted
                 for(uint8_t i = 0; i < CliEdit + 1; i++){
-                   putchar(CliLineBuffer[offset + i]);
+                    CLI_putchar(CliLineBuffer[offset + i]);
                 }
 
                 // Move cursor back to edit position
-                printf("\e[%uD", CliEdit);
+                CLI_CursorMoveLeft(CliEdit);
 
                 CliLineLen++;
              }
@@ -711,19 +759,19 @@ cli_result_t CLI_LineRun (uint8_t *line, uint16_t size)
 
    switch(Res){
       case CLI_CMD_NOT_FOUND:
-         puts("command not found");
+         stdinout->write("command not found\n", 18);
          break;
 
       case CLI_BAD_PARAM:
-         puts("Invalid parameter");
+         stdinout->write("Invalid parameter\n", 18);
          break;
 
       case CLI_MISSING_ARGS:
-         puts("Missing parameter");
+         stdinout->write("Missing parameter\n", 18);
          break;
 
       case CLI_OK_LF:
-         putchar('\n');
+         CLI_putchar('\n');
          break;
 
       default:
@@ -748,13 +796,18 @@ cli_result_t CLI_LineRun (uint8_t *line, uint16_t size)
 // =============================================================================
 void CLI_Prompt (void)
 {
-    printf(
-      VT100_BOLD
-      "%s "
-      VT100_NORMAL
-      ,Prompt);
+    uint8_t len = strlen(Prompt);
+
+    #if ENABLE_CLI_COLOR
+    stdinout->write(VT100_BOLD, 4);
+    stdinout->write(Prompt, len);
+    stdinout->write(VT100_NORMAL, 4);
+    #else
+    stdinout->write(Prompt, len);
+    #endif
 }
 
+#if 0 // if not justified to exist, delete it
 // =============================================================================
 // CLI_Commands
 // =============================================================================
@@ -774,17 +827,17 @@ int CLI_PrintCommands (int argc, char **argv)
 {
    (void)argc;
    (void)argv;
+   char buf[CLI_LINE_MAX_LEN];
 
-   for (int i = 0; i < CliCommandsCount; i++)
-   {
+   for (int i = 0; i < CliCommandsCount; i++){
       printf("\n %s", CliCommands[i].name);
    }
 
-   putchar('\n');
-   putchar('\n');
+   stdinout->write("\n\n", 2);
 
    return CLI_OK;
 }
+#endif
 
 // =============================================================================
 // CLI_RegisterCommand
